@@ -8,6 +8,7 @@ use App\Models\Appointment;
 use App\Models\AppointmentFlowLog;
 use App\Models\TeamMember;
 use App\Models\WhatsAppNotificationQueue;
+use App\Services\ResendTransactionalMailer;
 use Carbon\Carbon;
 use Illuminate\Support\Facades\Log;
 use Throwable;
@@ -15,7 +16,8 @@ use Throwable;
 class WhatsAppInteractiveApprovalService
 {
     public function __construct(
-        protected GrpcBridgeClient $grpcClient
+        protected GrpcBridgeClient $grpcClient,
+        protected ResendTransactionalMailer $mailer
     ) {}
 
     /**
@@ -234,12 +236,52 @@ class WhatsAppInteractiveApprovalService
                 } catch (\Throwable) {}
             }
 
+            // 📧 Send confirmation email to the client who requested the appointment
+            $clientEmailSent = false;
+            if (!empty($appointment->client_email)) {
+                $professionalLine = $appointment->teamMember?->name
+                    ? "\n• Profissional: *{$appointment->teamMember->name}*"
+                    : '';
+
+                $clientEmailSent = $this->mailer->send(
+                    toEmail: (string) $appointment->client_email,
+                    toName: (string) $appointment->client_name,
+                    subject: "Agendamento Confirmado — {$companyName}",
+                    badge: 'Agendamento Confirmado',
+                    brandName: $companyName,
+                    lines: [
+                        "Ótima notícia! Seu agendamento em *{$companyName}* foi aprovado e confirmado.",
+                        "• Serviço: *{$serviceName}*\n• Data: *{$formattedDate}*\n• Horário: *{$formattedTime}*{$professionalLine}",
+                    ],
+                    outroLines: [
+                        'Esperamos por você! Caso precise de ajuda, responda a este e-mail ou fale diretamente pelo WhatsApp.',
+                    ],
+                    replyToEmail: $appointment->user?->email,
+                );
+
+                if ($clientEmailSent) {
+                    try {
+                        AppointmentFlowLog::create([
+                            'user_id' => $appointment->user_id,
+                            'appointment_id' => $appointment->id,
+                            'event_type' => 'email_sent',
+                            'level' => 'info',
+                            'channel' => 'email',
+                            'title' => 'E-mail de Confirmação Enviado ao Cliente',
+                            'description' => "E-mail de confirmação disparado para {$appointment->client_email} após aprovação via WhatsApp.",
+                            'created_at' => now(),
+                        ]);
+                    } catch (Throwable) {}
+                }
+            }
+
             // Send confirmation receipt to the person who responded SIM
+            $notifyChannels = $clientEmailSent ? 'WhatsApp e E-mail' : 'WhatsApp';
             $replyText = "✅ *Agendamento #{$appointment->id} Aprovado com Sucesso!*\n\n"
                 . "👤 *Cliente:* {$appointment->client_name}\n"
                 . "📅 *Data:* {$formattedDate} às {$formattedTime}\n"
                 . "✂️ *Serviço:* {$serviceName}\n\n"
-                . "✨ O cliente foi notificado pelo WhatsApp com a confirmação!";
+                . "✨ O cliente foi notificado pelo {$notifyChannels} com a confirmação!";
 
             $targetRecipient = !empty($meta['jid']) ? $meta['jid'] : $cleanPhone;
             $this->grpcClient->sendMessage($targetRecipient, $replyText, $event->tenantId);
@@ -323,6 +365,25 @@ class WhatsAppInteractiveApprovalService
                 }
             }
 
+            // 📧 Send cancellation email to the client if email is available
+            if (!empty($appointment->client_email)) {
+                $this->mailer->send(
+                    toEmail: (string) $appointment->client_email,
+                    toName: (string) $appointment->client_name,
+                    subject: "Agendamento Cancelado — {$companyName}",
+                    badge: 'Atualização de Agendamento',
+                    brandName: $companyName,
+                    lines: [
+                        "Lamentamos informar que o seu pedido de agendamento em *{$companyName}* não pôde ser confirmado neste momento.",
+                        "• Serviço: *{$serviceName}*\n• Data solicitada: *{$formattedDate} às {$formattedTime}*",
+                    ],
+                    outroLines: [
+                        'Se desejar, você pode escolher um novo horário disponível diretamente na página de agendamento.',
+                    ],
+                    replyToEmail: $appointment->user?->email,
+                );
+            }
+
             // Send rejection receipt to the person who responded NAO
             $replyText = "🚫 *Agendamento #{$appointment->id} Recusado.*\n\n"
                 . "👤 *Cliente:* {$appointment->client_name}\n"
@@ -358,7 +419,7 @@ class WhatsAppInteractiveApprovalService
             } catch (Throwable) {}
 
             // Resolve public booking URL
-            $bookingUrl = $appointment->user?->publicBookingUrl() ?: 'https://agenda-app-d2lmgn-e3defc-209-126-81-68.sslip.io';
+            $bookingUrl = $appointment->user?->publicBookingUrl() ?: 'https://vtxagenda.online';
 
             // Insert flow log
             try {
@@ -408,6 +469,28 @@ class WhatsAppInteractiveApprovalService
                 try {
                     $this->grpcClient->sendMessage($clientCleanPhone, $customerMessage, $event->tenantId);
                 } catch (Throwable) {}
+            }
+
+            // 📧 Send reschedule email to the client with direct booking link
+            if (!empty($appointment->client_email)) {
+                $this->mailer->send(
+                    toEmail: (string) $appointment->client_email,
+                    toName: (string) $appointment->client_name,
+                    subject: "Solicitação de Remarcação — {$companyName}",
+                    badge: 'Remarcação de Horário',
+                    brandName: $companyName,
+                    lines: [
+                        "O estabelecimento *{$companyName}* solicitou a remarcação do seu agendamento.",
+                        "• Serviço: *{$serviceName}*\n• Horário anterior: *{$formattedDate} às {$formattedTime}*",
+                        'Clique no botão abaixo para escolher um novo dia e horário de sua preferência:',
+                    ],
+                    actionLabel: 'Escolher novo horário',
+                    actionUrl: $bookingUrl,
+                    outroLines: [
+                        'Agradecemos pela compreensão!',
+                    ],
+                    replyToEmail: $appointment->user?->email,
+                );
             }
 
             // Send confirmation receipt to the professional/company
